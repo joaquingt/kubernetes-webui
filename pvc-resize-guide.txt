@@ -1,0 +1,416 @@
+================================================================================
+KUBERNETES PVC RESIZE GUIDE - LOCAL-PATH PROVISIONER
+================================================================================
+
+OVERVIEW:
+This guide explains how to resize a PersistentVolumeClaim (PVC) when using 
+local-path provisioner storage class that doesn't support dynamic volume 
+expansion. The process involves data migration to a new larger PVC.
+
+WHEN TO USE THIS GUIDE:
+- Your storage class doesn't have "allowVolumeExpansion: true"
+- You're using local-path provisioner (common in k3s/kind clusters)
+- You need to increase PVC storage size
+- Direct "kubectl patch" resize fails with expansion not supported error
+
+PREREQUISITES:
+- kubectl access to your cluster
+- Sufficient node storage space for the new PVC size
+- Administrative access to scale deployments
+
+================================================================================
+STEP-BY-STEP RESIZE PROCEDURE
+================================================================================
+
+STEP 1: CHECK CURRENT PVC STATUS AND USAGE
+-------------------------------------------
+Purpose: Understand current storage usage before resizing
+
+Commands:
+kubectl get pvc <pvc-name> -n <namespace>
+kubectl describe pvc <pvc-name> -n <namespace>
+
+Example:
+kubectl get pvc open-webui-pvc -n openwebui
+kubectl describe pvc open-webui-pvc -n openwebui
+
+Sample Output:
+$ kubectl get pvc open-webui-pvc -n openwebui
+NAME             STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+open-webui-pvc   Bound    pvc-4ad8540e-0a07-45cf-9ddf-ecf3de1f71af   2Gi        RWO            standard       <unset>                 45m
+
+What to look for:
+- Current CAPACITY (e.g., 2Gi)
+- STATUS should be "Bound" 
+- Note the VOLUME name for reference
+
+STEP 2: CHECK ACTUAL DATA USAGE
+-------------------------------
+Purpose: Verify how much data needs to be backed up and ensure new size is adequate
+
+Commands:
+kubectl exec -n <namespace> <pod-name> -- df -h <mount-path>
+kubectl exec -n <namespace> <pod-name> -- du -sh <mount-path>
+
+Example:
+kubectl exec -n openwebui open-webui-deployment-xxx -- df -h /app/backend/data
+kubectl exec -n openwebui open-webui-deployment-xxx -- du -sh /app/backend/data
+
+Sample Output:
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-tvtjv -- df -h /app/backend/data
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        59G   13G   43G  23% /app/backend/data
+
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-tvtjv -- du -sh /app/backend/data
+1.7G    /app/backend/data
+
+What to look for:
+- Total used space (e.g., 1.7G)
+- Available space remaining
+- Confirm new size will be sufficient (recommend 2-3x current usage)
+
+STEP 3: VERIFY STORAGE CLASS CAPABILITIES
+-----------------------------------------
+Purpose: Confirm that dynamic expansion is not supported (why we need this procedure)
+
+Command:
+kubectl get storageclass <storage-class> -o yaml | grep allowVolumeExpansion
+
+Example:
+kubectl get storageclass standard -o yaml | grep allowVolumeExpansion
+
+Sample Output:
+$ kubectl get storageclass standard -o yaml | grep allowVolumeExpansion
+(no output - expansion not supported)
+
+Alternative check with full storageclass:
+$ kubectl get storageclass standard -o yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: standard
+provisioner: rancher.io/local-path
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+(Note: no allowVolumeExpansion field = expansion not supported)
+
+Expected result:
+- No output = expansion not supported (proceed with this guide)
+- "allowVolumeExpansion: true" = use direct kubectl patch instead
+
+STEP 4: UPDATE PVC MANIFEST FILE
+--------------------------------
+Purpose: Prepare the new PVC configuration with increased storage
+
+Action: Edit your PVC YAML file and change the storage request
+
+Before:
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+
+After:
+spec:
+  accessModes: ["ReadWriteOnce"] 
+  resources:
+    requests:
+      storage: 5Gi
+
+IMPORTANT: Save but don't apply yet!
+
+STEP 5: CREATE DATA BACKUP
+--------------------------
+Purpose: Protect against data loss during migration
+
+Commands:
+kubectl exec -n <namespace> <pod-name> -- tar -czf /tmp/backup.tar.gz -C <mount-path> .
+kubectl cp <namespace>/<pod-name>:/tmp/backup.tar.gz ./backup.tar.gz
+
+Example:
+kubectl exec -n openwebui open-webui-deployment-xxx -- tar -czf /tmp/webui-backup.tar.gz -C /app/backend/data .
+kubectl cp openwebui/open-webui-deployment-xxx:/tmp/webui-backup.tar.gz ./webui-backup.tar.gz
+
+Sample Output:
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-tvtjv -- tar -czf /tmp/webui-backup.tar.gz -C /app/backend/data .
+(no output - command successful)
+
+$ kubectl cp openwebui/open-webui-deployment-545dcc85d7-tvtjv:/tmp/webui-backup.tar.gz ./webui-backup.tar.gz
+tar: Removing leading `/' from member names
+
+What happens:
+- Creates compressed archive of all data in the PVC
+- Copies backup to your local machine for safety
+- This is your insurance against data loss
+
+STEP 6: SCALE DOWN APPLICATION
+------------------------------
+Purpose: Safely disconnect the application from the PVC before deletion
+
+Command:
+kubectl scale deployment <deployment-name> -n <namespace> --replicas=0
+
+Example:
+kubectl scale deployment open-webui-deployment -n openwebui --replicas=0
+
+Sample Output:
+$ kubectl scale deployment open-webui-deployment -n openwebui --replicas=0
+deployment.apps/open-webui-deployment scaled
+
+What happens:
+- Gracefully stops all pods using the PVC
+- Ensures no active file handles when we delete the PVC
+- Prevents data corruption during migration
+
+Verification:
+$ kubectl get pods -n openwebui
+No resources found in openwebui namespace.
+(Should show "No resources found" or all pods terminated)
+
+STEP 7: DELETE OLD PVC
+----------------------
+Purpose: Remove the old smaller PVC to make way for the new one
+
+Command:
+kubectl delete pvc <pvc-name> -n <namespace>
+
+Example:
+kubectl delete pvc open-webui-pvc -n openwebui
+
+Sample Output:
+$ kubectl delete pvc open-webui-pvc -n openwebui
+persistentvolumeclaim "open-webui-pvc" deleted from openwebui namespace
+
+What happens:
+- Deletes the PVC and its underlying storage
+- Frees up the PVC name for reuse
+- ALL DATA IS LOST at this point (hence the backup!)
+
+WARNING: This is the point of no return - ensure backup is complete!
+
+STEP 8: CREATE NEW LARGER PVC
+-----------------------------
+Purpose: Create the new PVC with increased storage capacity
+
+Command:
+kubectl apply -f <pvc-file>.yaml
+
+Example:
+kubectl apply -f /Users/jmendez/work/k8s/mik8s/webui-pvc.yaml
+
+Sample Output:
+$ kubectl apply -f /Users/jmendez/work/k8s/mik8s/webui-pvc.yaml
+persistentvolumeclaim/open-webui-pvc created
+
+What happens:
+- Creates new PVC with larger storage request
+- Initially shows "Pending" status (normal)
+- Will bind when first pod claims it
+
+Verification:
+$ kubectl get pvc open-webui-pvc -n openwebui
+NAME             STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+open-webui-pvc   Pending                                      standard       <unset>                 4s
+(Status may be "Pending" until pod starts)
+
+STEP 9: SCALE UP APPLICATION
+----------------------------
+Purpose: Restart the application with the new larger PVC
+
+Command:
+kubectl scale deployment <deployment-name> -n <namespace> --replicas=1
+
+Example:
+kubectl scale deployment open-webui-deployment -n openwebui --replicas=1
+
+Sample Output:
+$ kubectl scale deployment open-webui-deployment -n openwebui --replicas=1
+deployment.apps/open-webui-deployment scaled
+
+What happens:
+- Starts new pod which claims the new PVC
+- PVC status changes from "Pending" to "Bound"
+- Pod gets fresh, empty storage mounted
+
+Verification:
+$ kubectl get pods -n openwebui
+NAME                                     READY   STATUS    RESTARTS   AGE
+open-webui-deployment-545dcc85d7-2pj84   1/1     Running   0          5s
+
+$ kubectl get pvc open-webui-pvc -n openwebui
+NAME             STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+open-webui-pvc   Bound    pvc-b93640ba-eea5-47a0-9a10-a4dd58cda130   5Gi        RWO            standard       <unset>                 40s
+(Pod should be Running, PVC should be Bound with new size)
+
+STEP 10: RESTORE DATA FROM BACKUP
+---------------------------------
+Purpose: Restore all application data to the new larger PVC
+
+Commands:
+kubectl cp ./backup.tar.gz <namespace>/<new-pod-name>:/tmp/backup.tar.gz
+kubectl exec -n <namespace> <new-pod-name> -- tar -xzf /tmp/backup.tar.gz -C <mount-path>
+
+Example:
+kubectl cp ./webui-backup.tar.gz openwebui/open-webui-deployment-xxx:/tmp/webui-backup.tar.gz
+kubectl exec -n openwebui open-webui-deployment-xxx -- tar -xzf /tmp/webui-backup.tar.gz -C /app/backend/data
+
+Sample Output:
+$ kubectl cp ./webui-backup.tar.gz openwebui/open-webui-deployment-545dcc85d7-2pj84:/tmp/webui-backup.tar.gz
+(no output - command successful)
+
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- tar -xzf /tmp/webui-backup.tar.gz -C /app/backend/data
+(no output - command successful)
+
+What happens:
+- Copies backup file into new pod
+- Extracts all files to the mounted PVC location
+- Restores original directory structure and permissions
+
+STEP 11: VERIFY RESTORATION
+---------------------------
+Purpose: Confirm all data was restored successfully and check new capacity
+
+Commands:
+kubectl exec -n <namespace> <pod-name> -- du -sh <mount-path>
+kubectl exec -n <namespace> <pod-name> -- df -h <mount-path>
+kubectl exec -n <namespace> <pod-name> -- ls -la <mount-path>
+
+Example:
+kubectl exec -n openwebui open-webui-deployment-xxx -- du -sh /app/backend/data
+kubectl exec -n openwebui open-webui-deployment-xxx -- df -h /app/backend/data
+kubectl exec -n openwebui open-webui-deployment-xxx -- ls -la /app/backend/data
+
+Sample Output:
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- du -sh /app/backend/data
+1.7G    /app/backend/data
+
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- df -h /app/backend/data
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        59G   14G   42G  26% /app/backend/data
+
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- ls -la /app/backend/data
+total 1756
+drwxrwxrwx 5 root root    4096 Oct 18 07:46 .
+drwxr-xr-x 1 root root    4096 Oct 18 07:07 ..
+drwxr-xr-x 5 root root    4096 Oct 18 07:05 cache
+drwxr-xr-x 2 root root    4096 Oct 18 07:36 uploads
+drwxr-xr-x 3 root root    4096 Oct 18 07:36 vector_db
+-rw-r--r-- 1 root root 1769472 Oct 18 07:46 webui.db
+
+What to verify:
+- Data usage matches original (e.g., 1.7G)
+- All directories/files are present
+- New capacity is available (e.g., 5Gi total)
+- Application functions normally
+
+STEP 12: CLEANUP
+----------------
+Purpose: Remove temporary backup files
+
+Commands:
+rm ./backup.tar.gz
+kubectl exec -n <namespace> <pod-name> -- rm /tmp/backup.tar.gz
+
+Example:
+rm ./webui-backup.tar.gz
+kubectl exec -n openwebui open-webui-deployment-xxx -- rm /tmp/webui-backup.tar.gz
+
+Sample Output:
+$ rm ./webui-backup.tar.gz && kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- rm /tmp/webui-backup.tar.gz
+(no output - commands successful)
+
+What happens:
+- Removes local backup file
+- Removes backup file from pod
+- Frees up temporary storage space
+
+================================================================================
+TROUBLESHOOTING
+================================================================================
+
+ISSUE: Direct kubectl patch fails with expansion error
+EXAMPLE OUTPUT:
+$ kubectl patch pvc open-webui-pvc -n openwebui -p '{"spec":{"resources":{"requests":{"storage":"5Gi"}}}}'
+Error from server (Forbidden): persistentvolumeclaims "open-webui-pvc" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize
+
+SOLUTION: This confirms you need the migration procedure in this guide
+
+ISSUE: Pod fails to start after PVC creation
+SOLUTION: Check events with "kubectl describe pod <pod-name> -n <namespace>"
+Common causes: Insufficient node storage, permission issues
+
+ISSUE: Backup extraction fails
+SOLUTION: Check if pod has write permissions to mount path
+Try: kubectl exec <pod> -- ls -la <parent-directory>
+
+ISSUE: Application doesn't work after restoration
+SOLUTION: Check if all files restored correctly
+Compare file counts: kubectl exec <pod> -- find <mount-path> -type f | wc -l
+
+ISSUE: PVC stays in Pending state
+SOLUTION: Check storage class and node capacity
+Command: kubectl describe pvc <pvc-name> -n <namespace>
+
+ISSUE: "No space left on device" during backup
+SOLUTION: Use streaming backup instead:
+kubectl exec <pod> -- tar -czf - -C <mount-path> . > backup.tar.gz
+
+================================================================================
+BEST PRACTICES
+================================================================================
+
+1. ALWAYS CREATE BACKUPS: Never skip the backup step, even for test data
+
+2. TEST IN NON-PRODUCTION FIRST: Practice this procedure in dev environment
+
+3. PLAN DOWNTIME: This process requires application downtime during migration
+
+4. SIZE APPROPRIATELY: Choose new size with growth headroom (2-3x current usage)
+
+5. MONITOR AFTER RESIZE: Watch for any application issues post-migration
+
+6. DOCUMENT SPECIFICS: Note your specific pod names, namespaces, mount paths
+
+7. HAVE ROLLBACK PLAN: Keep backup until you're confident migration succeeded
+
+================================================================================
+QUICK REFERENCE COMMAND TEMPLATE
+================================================================================
+
+# Replace these variables with your actual values:
+NAMESPACE="your-namespace"
+PVC_NAME="your-pvc-name" 
+DEPLOYMENT_NAME="your-deployment-name"
+POD_NAME="your-pod-name"
+MOUNT_PATH="/your/mount/path"
+BACKUP_FILE="your-backup.tar.gz"
+
+# Complete procedure in order:
+kubectl get pvc $PVC_NAME -n $NAMESPACE
+kubectl exec -n $NAMESPACE $POD_NAME -- du -sh $MOUNT_PATH
+kubectl exec -n $NAMESPACE $POD_NAME -- tar -czf /tmp/$BACKUP_FILE -C $MOUNT_PATH .
+kubectl cp $NAMESPACE/$POD_NAME:/tmp/$BACKUP_FILE ./$BACKUP_FILE
+kubectl scale deployment $DEPLOYMENT_NAME -n $NAMESPACE --replicas=0
+kubectl delete pvc $PVC_NAME -n $NAMESPACE
+kubectl apply -f your-pvc-file.yaml
+kubectl scale deployment $DEPLOYMENT_NAME -n $NAMESPACE --replicas=1
+kubectl cp ./$BACKUP_FILE $NAMESPACE/<new-pod>:/tmp/$BACKUP_FILE
+kubectl exec -n $NAMESPACE <new-pod> -- tar -xzf /tmp/$BACKUP_FILE -C $MOUNT_PATH
+kubectl exec -n $NAMESPACE <new-pod> -- du -sh $MOUNT_PATH
+rm ./$BACKUP_FILE
+kubectl exec -n $NAMESPACE <new-pod> -- rm /tmp/$BACKUP_FILE
+
+================================================================================
+NOTES
+================================================================================
+
+- This procedure is specific to storage classes WITHOUT allowVolumeExpansion
+- For CSI drivers with expansion support, use: kubectl patch pvc <name> -p '{"spec":{"resources":{"requests":{"storage":"<new-size>"}}}}'
+- Backup retention: Keep backups until you're confident the resize was successful
+- Network transfer time depends on data size and cluster network performance
+- Some applications may need restart after data restoration to pick up changes
+
+================================================================================
+END OF GUIDE
+================================================================================

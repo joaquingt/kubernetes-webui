@@ -1,0 +1,501 @@
+================================================================================
+KUBERNETES RESOURCE OPTIMIZATION GUIDE - CPU & MEMORY ANALYSIS
+================================================================================
+
+OVERVIEW:
+This guide explains how to analyze and optimize CPU and memory resource 
+allocation for Kubernetes deployments. It covers assessment techniques,
+monitoring methods, and decision-making criteria for right-sizing resources.
+
+WHEN TO USE THIS GUIDE:
+- Optimizing resource requests and limits for existing deployments
+- Investigating performance issues or resource constraints
+- Right-sizing resources after initial deployment
+- Preventing over-provisioning or under-provisioning
+- Planning resource allocation for new applications
+
+PREREQUISITES:
+- kubectl access to your cluster
+- Basic understanding of Kubernetes resource management
+- Access to application logs and metrics (if available)
+
+================================================================================
+STEP-BY-Step RESOURCE ANALYSIS PROCEDURE
+================================================================================
+
+STEP 1: EXAMINE CURRENT RESOURCE CONFIGURATION
+----------------------------------------------
+Purpose: Understand the baseline resource allocation before optimization
+
+Commands:
+kubectl get deployment <deployment-name> -n <namespace> -o yaml | grep -A 10 resources
+kubectl describe deployment <deployment-name> -n <namespace>
+
+Example:
+kubectl get deployment open-webui-deployment -n openwebui -o yaml | grep -A 10 resources
+
+Sample Output:
+        resources:
+          limits:
+            cpu: "1000m"
+            memory: 3Gi
+          requests:
+            cpu: 500m
+            memory: 1Gi
+
+What to note:
+- Current CPU requests/limits (e.g., 500m/1000m)
+- Current memory requests/limits (e.g., 1Gi/3Gi)  
+- Request-to-limit ratios for both CPU and memory
+- QoS class implications (Guaranteed, Burstable, BestEffort)
+
+STEP 2: CHECK CURRENT RESOURCE UTILIZATION
+------------------------------------------
+Purpose: Measure actual resource consumption vs allocated resources
+
+Method A - Using Metrics Server (if available):
+kubectl top pods -n <namespace>
+kubectl top nodes
+
+Method B - Direct pod inspection:
+kubectl exec -n <namespace> <pod-name> -- cat /proc/meminfo | head -5
+kubectl get pods -n <namespace> -o wide
+
+Example:
+kubectl top pod -n openwebui
+
+Sample Output (if metrics available):
+NAME                                     CPU(cores)   MEMORY(bytes)
+open-webui-deployment-xxx                45m          1205Mi
+
+Sample Output (fallback method):
+$ kubectl exec -n openwebui open-webui-deployment-545dcc85d7-2pj84 -- cat /proc/meminfo | head -5
+MemTotal:        8024600 kB
+MemFree:         1683660 kB
+MemAvailable:    5584364 kB
+Buffers:          148840 kB
+Cached:          3659916 kB
+
+What to analyze:
+- Actual CPU usage vs CPU limits
+- Memory usage patterns vs memory limits
+- Available memory headroom
+- System vs application memory usage
+
+STEP 3: ANALYZE POD STABILITY AND RESTART PATTERNS
+--------------------------------------------------
+Purpose: Identify resource-related issues through pod behavior analysis
+
+Commands:
+kubectl get pods -n <namespace> -o wide
+kubectl describe pod -n <namespace> <pod-name>
+
+Example:
+kubectl get pods -n openwebui -o wide
+
+Sample Output:
+NAME                                     READY   STATUS    RESTARTS   AGE   IP            NODE
+open-webui-deployment-545dcc85d7-2pj84   1/1     Running   0          10m   10.244.0.13   desktop-control-plane
+
+Key indicators:
+- RESTARTS count (0 = good, >0 investigate causes)
+- STATUS (Running = healthy, CrashLoopBackOff/OOMKilled = resource issues)
+- AGE (recent restarts may indicate resource problems)
+- Ready status (1/1 = healthy)
+
+Detailed pod analysis:
+kubectl describe pod -n <namespace> <pod-name> | grep -A 10 -B 5 "Limits\|Requests\|Events"
+
+Sample Output:
+    Limits:
+      cpu:     1
+      memory:  3Gi
+    Requests:
+      cpu:     500m
+      memory:  1Gi
+    Events:
+      Type    Reason     Age   From               Message
+      ----    ------     ----  ----               -------
+      Normal  Scheduled  10m   default-scheduler  Successfully assigned openwebui/open-webui-deployment-xxx
+      Normal  Created    10m   kubelet            Created container open-webui
+      Normal  Started    10m   kubelet            Started container open-webui
+
+Red flags in events:
+- "OOMKilled" = memory limit too low
+- "FailedScheduling" = requests too high for available nodes
+- Frequent "BackOff" = restart loops due to resource issues
+
+STEP 4: EXAMINE APPLICATION LOGS FOR RESOURCE HINTS
+---------------------------------------------------
+Purpose: Look for application-level indicators of resource constraints
+
+Commands:
+kubectl logs -n <namespace> <pod-name> --tail=50
+kubectl logs -n <namespace> <pod-name> --previous (if pod restarted)
+
+Example:
+kubectl logs -n openwebui open-webui-deployment-545dcc85d7-2pj84 --tail=20
+
+Sample Output:
+2025-10-18 07:57:09.303 | INFO     | uvicorn.protocols.http.httptools_impl:send:476 - 172.18.0.4:0 - "GET /_app/version.json HTTP/1.1" 200
+2025-10-18 08:06:58.669 | INFO     | uvicorn.protocols.http.httptools_impl:send:476 - 172.18.0.4:0 - "POST /api/v1/chats/xxx HTTP/1.1" 401
+
+What to look for:
+✅ Healthy patterns:
+- Regular HTTP requests completing successfully
+- Normal application startup sequences
+- No memory or timeout errors
+
+🚨 Warning signs:
+- OutOfMemory exceptions
+- Timeout errors during processing
+- Failed to allocate memory messages
+- CPU-related performance warnings
+- Connection timeouts
+
+STEP 5: ANALYZE APPLICATION-SPECIFIC RESOURCE USAGE
+---------------------------------------------------
+Purpose: Understand workload-specific resource requirements
+
+For ML/AI applications (like Open WebUI):
+kubectl exec -n <namespace> <pod-name> -- du -sh <data-directory>
+kubectl exec -n <namespace> <pod-name> -- find <cache-directory> -name "*.bin" -o -name "*.safetensors"
+
+Example:
+kubectl exec -n openwebui open-webui-deployment-xxx -- du -sh /app/backend/data
+kubectl exec -n openwebui open-webui-deployment-xxx -- find /app/backend/data/cache -name "*.bin" | head -5
+
+Sample Output:
+$ kubectl exec -n openwebui open-webui-deployment-xxx -- du -sh /app/backend/data
+1.7G    /app/backend/data
+
+$ kubectl exec -n openwebui open-webui-deployment-xxx -- find /app/backend/data/cache -name "*.bin" | head -5
+/app/backend/data/cache/embedding/models/models--sentence-transformers--all-MiniLM-L6-v2/.../pytorch_model.bin
+/app/backend/data/cache/embedding/models/models--sentence-transformers--all-MiniLM-L6-v2/.../openvino_model.bin
+
+Resource implications:
+- Large model caches = higher memory requirements during loading
+- Multiple model files = potential memory spikes during initialization  
+- Persistent storage = affects startup time but not runtime memory
+
+For web applications:
+- Check connection pool sizes
+- Database connection requirements
+- Static asset cache sizes
+- Session storage requirements
+
+STEP 6: EVALUATE ARCHITECTURAL CONSIDERATIONS
+---------------------------------------------
+Purpose: Factor in deployment architecture for resource planning
+
+Check external dependencies:
+kubectl get deployment <deployment-name> -n <namespace> -o yaml | grep -A 5 env
+kubectl describe deployment <deployment-name> -n <namespace> | grep -A 10 Environment
+
+Example:
+kubectl get deployment open-webui-deployment -n openwebui -o yaml | grep -A 5 env
+
+Sample Output:
+        env:
+        - name: OLLAMA_BASE_URL
+          value: http://192.168.1.68:11434
+
+Architecture impact analysis:
+✅ External LLM server (OLLAMA_BASE_URL): 
+   - Reduces local CPU/memory requirements
+   - Application acts as lightweight frontend
+   - Network I/O bound rather than compute bound
+
+❌ Embedded ML models:
+   - Requires significant CPU for inference
+   - High memory for model loading
+   - GPU requirements for large models
+
+✅ Database external:
+   - Lower local memory requirements
+   - Predictable resource usage
+
+❌ Embedded database:
+   - Memory grows with data size
+   - CPU usage for queries and indexing
+
+STEP 7: DETERMINE OPTIMAL RESOURCE ALLOCATION
+---------------------------------------------
+Purpose: Calculate right-sized resource requests and limits based on analysis
+
+Resource Sizing Formula:
+
+MEMORY:
+Base Memory + Model Cache + Working Memory + Safety Margin = Total Memory Limit
+Baseline Request = 70-80% of Total Memory Limit
+
+CPU:  
+Base CPU + Peak Processing + Concurrent Users = Total CPU Limit
+Baseline Request = 50-70% of Total CPU Limit
+
+Example Calculation (Open WebUI):
+Memory Analysis:
+- Application base: ~200Mi
+- Model cache: ~1.7Gi  
+- Working memory: ~300Mi
+- Safety margin: ~800Mi
+- Total needed: ~3Gi ✅
+
+CPU Analysis:
+- Base application: ~100m
+- Peak processing: ~400m  
+- Multi-user handling: ~500m
+- Total needed: ~1000m ✅
+
+Quality of Service (QoS) Planning:
+- Guaranteed: requests = limits (predictable, higher priority)
+- Burstable: requests < limits (flexible, good for variable workloads)
+- BestEffort: no requests/limits (lowest priority, risky)
+
+STEP 8: IMPLEMENT RESOURCE CHANGES (IF NEEDED)
+----------------------------------------------
+Purpose: Apply optimized resource configuration
+
+Edit deployment manifest:
+# Before optimization
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"  
+  limits:
+    cpu: "200m"
+    memory: "256Mi"
+
+# After optimization  
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "1000m" 
+    memory: "3Gi"
+
+Apply changes:
+kubectl apply -f <deployment-file>.yaml
+
+Monitor rollout:
+kubectl rollout status deployment <deployment-name> -n <namespace>
+kubectl get pods -n <namespace> -w
+
+Example:
+kubectl apply -f /Users/jmendez/work/k8s/mik8s/webui-deployment.yaml
+kubectl rollout status deployment open-webui-deployment -n openwebui
+
+STEP 9: VALIDATE OPTIMIZATION RESULTS
+-------------------------------------
+Purpose: Confirm that resource changes achieved desired outcomes
+
+Post-change monitoring:
+kubectl get pods -n <namespace>
+kubectl logs -n <namespace> <new-pod-name> --tail=20
+kubectl describe pod -n <namespace> <new-pod-name>
+
+Performance validation:
+- Application startup time
+- Response time for typical operations
+- Memory usage patterns
+- CPU utilization under load
+- Absence of OOMKilled events
+
+Example validation:
+$ kubectl get pods -n openwebui
+NAME                                     READY   STATUS    RESTARTS   AGE
+open-webui-deployment-xxx                1/1     Running   0          2m
+
+Success indicators:
+✅ Pod starts successfully (Running status)
+✅ Zero restarts after resource change
+✅ Application logs show normal operation
+✅ No resource-related errors in events
+✅ Performance meets expectations
+
+STEP 10: ESTABLISH ONGOING MONITORING  
+--------------------------------------
+Purpose: Maintain optimal resource allocation over time
+
+Set up monitoring:
+kubectl top pods -n <namespace> (regular checks)
+kubectl get events -n <namespace> --sort-by=.metadata.creationTimestamp
+
+Long-term tracking:
+- Weekly resource utilization reviews
+- Monthly capacity planning assessments
+- Performance trending analysis
+- Resource efficiency metrics
+
+Alerting thresholds:
+- Memory usage > 80% of limit
+- CPU usage consistently > 70% of limit  
+- Pod restart frequency increasing
+- Response time degradation
+
+================================================================================
+DECISION MATRIX FOR RESOURCE OPTIMIZATION
+================================================================================
+
+INCREASE RESOURCES WHEN:
+🔴 Pod frequently OOMKilled or restarting
+🔴 Application logs show memory/timeout errors
+🔴 CPU throttling causing performance issues
+🔴 Startup time unacceptably slow due to resource constraints
+🔴 Users reporting slow response times
+🔴 Planning to increase concurrent users significantly
+
+KEEP CURRENT RESOURCES WHEN:
+🟢 Pod stable with zero restarts
+🟢 Memory usage < 70% of limits consistently  
+🟢 CPU usage reasonable for workload type
+🟢 Application performing acceptably
+🟢 No resource-related errors in logs
+🟢 External dependencies handle heavy processing
+
+DECREASE RESOURCES WHEN:
+🟡 Memory usage consistently < 40% of limits
+🟡 CPU usage consistently < 30% of limits
+🟡 Over-provisioning causing resource waste
+🟡 Need to fit more pods on existing nodes
+🟡 Cost optimization required
+
+================================================================================
+WORKLOAD-SPECIFIC OPTIMIZATION GUIDELINES  
+================================================================================
+
+WEB FRONTENDS (like Open WebUI):
+CPU: 100m-1000m (depends on user concurrency)
+Memory: 512Mi-3Gi (depends on caching and session storage)
+Pattern: Burstable QoS, moderate requests, higher limits
+
+MICROSERVICES:
+CPU: 50m-500m (lightweight, API-focused)  
+Memory: 128Mi-1Gi (stateless, minimal caching)
+Pattern: Guaranteed QoS for critical services
+
+DATABASES:
+CPU: 500m-4000m (query processing intensive)
+Memory: 2Gi-16Gi (buffer pools, caching)
+Pattern: Guaranteed QoS, high requests close to limits
+
+ML/AI APPLICATIONS:
+CPU: 1000m-8000m (model inference, training)
+Memory: 2Gi-32Gi (model loading, embeddings)  
+Pattern: Consider GPU resources, high memory limits
+
+BATCH PROCESSING:
+CPU: 1000m-4000m (computation heavy)
+Memory: 1Gi-8Gi (data processing buffers)
+Pattern: BestEffort or Burstable for cost efficiency
+
+================================================================================
+TROUBLESHOOTING COMMON RESOURCE ISSUES
+================================================================================
+
+ISSUE: Pod stuck in Pending state
+CAUSE: Resource requests too high for available node capacity
+SOLUTION: Check node resources with kubectl describe nodes
+          Reduce requests or add more nodes
+
+ISSUE: Frequent OOMKilled events  
+CAUSE: Memory limit too low for application needs
+SOLUTION: Increase memory limits, analyze memory usage patterns
+          Check for memory leaks in application
+
+ISSUE: CPU throttling (high CPU wait times)
+CAUSE: CPU limits too restrictive for workload
+SOLUTION: Increase CPU limits or optimize application efficiency
+          Consider if workload is CPU-bound vs I/O-bound
+
+ISSUE: Poor application performance despite adequate resources
+CAUSE: External dependencies, network issues, or application inefficiency  
+SOLUTION: Check external service latency, network connectivity
+          Profile application for bottlenecks
+
+ISSUE: Resource waste (low utilization)
+CAUSE: Over-provisioned requests/limits
+SOLUTION: Gradually reduce limits while monitoring performance
+          Implement proper monitoring before optimization
+
+================================================================================
+BEST PRACTICES FOR RESOURCE MANAGEMENT
+================================================================================
+
+1. START CONSERVATIVE: Begin with higher limits, optimize down based on data
+
+2. MONITOR CONTINUOUSLY: Resource needs change with usage patterns and data growth
+
+3. TEST CHANGES: Use staging environments to validate resource modifications  
+
+4. DOCUMENT DECISIONS: Keep records of why specific resource levels were chosen
+
+5. CONSIDER QoS IMPACT: Understand scheduling priority implications of resource settings
+
+6. PLAN FOR GROWTH: Size for expected future usage, not just current needs
+
+7. USE HORIZONTAL SCALING: Sometimes adding replicas is better than increasing resources
+
+8. PROFILE APPLICATIONS: Understand your application's resource usage patterns
+
+9. SET APPROPRIATE RATIOS: Typically request 50-80% of limits for flexibility
+
+10. REGULAR REVIEWS: Schedule periodic resource optimization reviews
+
+================================================================================
+QUICK REFERENCE COMMAND TEMPLATE
+================================================================================
+
+# Replace these variables with your actual values:
+NAMESPACE="your-namespace"
+DEPLOYMENT_NAME="your-deployment-name"
+POD_NAME="your-pod-name"
+DATA_PATH="/your/app/data/path"
+
+# Complete analysis procedure:
+kubectl get deployment $DEPLOYMENT_NAME -n $NAMESPACE -o yaml | grep -A 10 resources
+kubectl get pods -n $NAMESPACE -o wide
+kubectl describe pod -n $NAMESPACE $POD_NAME | grep -A 10 -B 5 "Limits\|Requests\|Events"
+kubectl logs -n $NAMESPACE $POD_NAME --tail=20
+kubectl exec -n $NAMESPACE $POD_NAME -- cat /proc/meminfo | head -5
+kubectl exec -n $NAMESPACE $POD_NAME -- du -sh $DATA_PATH
+kubectl top pods -n $NAMESPACE
+kubectl get events -n $NAMESPACE --sort-by=.metadata.creationTimestamp
+
+# Apply optimized resources:
+kubectl apply -f your-deployment.yaml
+kubectl rollout status deployment $DEPLOYMENT_NAME -n $NAMESPACE
+
+# Validate changes:
+kubectl get pods -n $NAMESPACE
+kubectl logs -n $NAMESPACE <new-pod-name> --tail=10
+
+================================================================================
+RESOURCE OPTIMIZATION CHECKLIST
+================================================================================
+
+PRE-OPTIMIZATION:
+☐ Document current resource allocation
+☐ Gather baseline performance metrics  
+☐ Review application architecture and dependencies
+☐ Identify peak usage patterns
+☐ Check for any existing resource-related issues
+
+DURING ANALYSIS:
+☐ Measure actual resource utilization
+☐ Analyze pod stability and restart patterns
+☐ Review application logs for resource hints
+☐ Evaluate workload-specific requirements
+☐ Consider external dependencies impact
+
+POST-OPTIMIZATION:
+☐ Validate pod starts successfully with new resources
+☐ Monitor performance after changes
+☐ Verify no resource-related errors occur
+☐ Document optimization decisions and rationale  
+☐ Set up ongoing monitoring and alerting
+
+================================================================================
+END OF GUIDE  
+================================================================================
